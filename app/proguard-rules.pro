@@ -1,21 +1,33 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# FakeStandby R8 / ProGuard rules
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Preserve line numbers for crash diagnostics (hide original file names)
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Entry point launched dynamically by name via `app_process`
+-keep class com.example.server.FakeStandbyServer {
+    public static void main(java.lang.String[]);
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# JNI native methods (libspake2.so used by kadb wireless ADB pairing)
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+
+-keep class io.github.muntashirakon.crypto.spake2.** { *; }
+
+# Keep BouncyCastle security providers referenced reflectively (avoid keeping all of BC)
+-keep class org.bouncycastle.jce.provider.BouncyCastleProvider {
+    public <init>();
+}
+-keep class org.bouncycastle.jcajce.provider.digest.** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.** { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.** { *; }
+
+# Suppress warnings for optional desktop/JDK classes referenced by BouncyCastle
+-dontwarn org.bouncycastle.**
+-dontwarn javax.naming.**
+-dontwarn java.lang.management.**
+-dontwarn java.beans.**
+-dontwarn java.awt.**
+-dontwarn org.slf4j.**

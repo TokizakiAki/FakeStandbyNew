@@ -246,6 +246,7 @@ class AdbManager private constructor(private val appContext: Context) {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun legacyResolvePairing(serviceInfo: NsdServiceInfo, onPortFound: ((Int) -> Unit)?) {
         try {
             nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
@@ -302,28 +303,7 @@ class AdbManager private constructor(private val appContext: Context) {
 
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                     Log.d(TAG, "Connect service found: ${serviceInfo.serviceName}")
-                    try {
-                        nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                                Log.w(TAG, "Connect resolve failed: $errorCode")
-                            }
-
-                            override fun onServiceResolved(info: NsdServiceInfo) {
-                                val port = info.port
-                                if (port > 0) {
-                                    _discoveredConnectPort.value = port
-                                    activeConnectPort = port
-                                    prefs.setAdbConnectPort(port)
-                                    Log.i(TAG, "Discovered active connect port: $port")
-                                    scope.launch {
-                                        connect(port)
-                                    }
-                                }
-                            }
-                        })
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error resolving connect service", e)
-                    }
+                    resolveConnectService(serviceInfo)
                 }
 
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) {
@@ -365,6 +345,64 @@ class AdbManager private constructor(private val appContext: Context) {
                 if (connectDiscoveryListener === listener) {
                     connectDiscoveryListener = null
                 }
+            }
+        }
+    }
+
+    private fun resolveConnectService(serviceInfo: NsdServiceInfo) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                nsdManager.registerServiceInfoCallback(
+                    serviceInfo,
+                    { it.run() },
+                    object : NsdManager.ServiceInfoCallback {
+                        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                            Log.w(TAG, "Connect info callback failed: $errorCode, fallback resolve")
+                            legacyResolveConnect(serviceInfo)
+                        }
+
+                        override fun onServiceUpdated(info: NsdServiceInfo) {
+                            handleConnectPortFound(info.port)
+                        }
+
+                        override fun onServiceLost() {}
+                        override fun onServiceInfoCallbackUnregistered() {}
+                    }
+                )
+            } else {
+                legacyResolveConnect(serviceInfo)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error resolving connect service", e)
+            legacyResolveConnect(serviceInfo)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun legacyResolveConnect(serviceInfo: NsdServiceInfo) {
+        try {
+            nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                    Log.w(TAG, "Connect resolve failed: $errorCode")
+                }
+
+                override fun onServiceResolved(info: NsdServiceInfo) {
+                    handleConnectPortFound(info.port)
+                }
+            })
+        } catch (e: Exception) {
+            Log.e(TAG, "Error resolving connect service", e)
+        }
+    }
+
+    private fun handleConnectPortFound(port: Int) {
+        if (port > 0) {
+            _discoveredConnectPort.value = port
+            activeConnectPort = port
+            prefs.setAdbConnectPort(port)
+            Log.i(TAG, "Discovered active connect port: $port")
+            scope.launch {
+                connect(port)
             }
         }
     }

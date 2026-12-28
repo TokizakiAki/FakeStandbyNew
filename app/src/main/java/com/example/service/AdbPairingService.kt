@@ -8,7 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -18,12 +17,13 @@ import com.example.R
 import com.example.adb.AdbManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class AdbPairingService : Service() {
-    private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private lateinit var adbManager: AdbManager
     private var currentPort: Int = -1
 
@@ -65,15 +65,11 @@ class AdbPairingService : Service() {
     private fun startPairingFlow() {
         val initialNotification = buildSearchingNotification()
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    initialNotification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, initialNotification)
-            }
+            startForeground(
+                NOTIFICATION_ID,
+                initialNotification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
         } catch (e: Exception) {
             Log.e(TAG, "startForeground error", e)
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -269,6 +265,7 @@ class AdbPairingService : Service() {
 
     override fun onDestroy() {
         adbManager.stopPairingDiscovery()
+        scope.cancel()
         super.onDestroy()
     }
 
@@ -289,11 +286,7 @@ class AdbPairingService : Service() {
             val intent = Intent(context, AdbPairingService::class.java).apply {
                 action = ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
 
         fun stopSearch(context: Context) {

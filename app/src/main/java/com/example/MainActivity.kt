@@ -44,7 +44,7 @@ import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DirectionsRun
+import androidx.compose.material.icons.automirrored.filled.DirectionsRun
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
@@ -516,7 +516,7 @@ fun WirelessAdbSection(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (isDaemonAlive) Icons.Default.DirectionsRun else Icons.Default.Wifi,
+                        imageVector = if (isDaemonAlive) Icons.AutoMirrored.Filled.DirectionsRun else Icons.Default.Wifi,
                         contentDescription = null,
                         tint = if (isDaemonAlive || isConnected) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -697,7 +697,7 @@ fun WirelessAdbSection(
                             .testTag("start_daemon_btn"),
                         shape = RoundedCornerShape(10.dp)
                     ) {
-                        Icon(Icons.Default.DirectionsRun, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.AutoMirrored.Filled.DirectionsRun, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("启动Shell保活", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
                     }
@@ -1200,7 +1200,7 @@ fun WakeUpSettingsSection(
             )
 
             SettingToggleRow(
-                icon = Icons.Default.DirectionsRun,
+                icon = Icons.AutoMirrored.Filled.DirectionsRun,
                 title = "应急五连击唤醒",
                 desc = "单手不便使用四指时，快速连续轻触屏幕 5 次亦可紧急恢复屏幕显示。",
                 checked = config.emergencyTapWake,
