@@ -64,6 +64,9 @@ class AdbManager private constructor(private val appContext: Context) {
 
     private var activeKadb: Kadb? = null
     private var activeConnectPort: Int = prefs.config.value.adbConnectPort
+    private val connectLock = Any()
+    @Volatile
+    private var connectingPort: Int = -1
 
     private val nsdManager by lazy {
         appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
@@ -396,13 +399,34 @@ class AdbManager private constructor(private val appContext: Context) {
     }
 
     private fun handleConnectPortFound(port: Int) {
-        if (port > 0) {
-            _discoveredConnectPort.value = port
-            activeConnectPort = port
+        if (port <= 0) return
+        val portChanged = _discoveredConnectPort.value != port
+        _discoveredConnectPort.value = port
+        activeConnectPort = port
+        if (portChanged) {
             prefs.setAdbConnectPort(port)
             Log.i(TAG, "Discovered active connect port: $port")
-            scope.launch {
+        }
+        val alreadyHealthy = !portChanged && _isConnected.value && try {
+            activeKadb?.connectionCheck() == true
+        } catch (_: Throwable) {
+            false
+        }
+        if (alreadyHealthy) return
+
+        synchronized(connectLock) {
+            if (connectingPort == port) return
+            connectingPort = port
+        }
+        scope.launch {
+            try {
                 connect(port)
+            } finally {
+                synchronized(connectLock) {
+                    if (connectingPort == port) {
+                        connectingPort = -1
+                    }
+                }
             }
         }
     }
@@ -539,22 +563,37 @@ class AdbManager private constructor(private val appContext: Context) {
             false
         }
 
-        if (AdbServerClient.isDaemonRunning(appContext)) {
-            val runningVersion = AdbServerClient.getDaemonVersion(appContext)
-            if (runningVersion >= FakeStandbyServer.PROTOCOL_VERSION) {
-                _isDaemonAlive.value = true
-                Log.i(TAG, "Shell UID daemon v$runningVersion is already running and up to date.")
-                return@withContext true
+        when (val status = AdbServerClient.getDaemonStatus(appContext)) {
+            is AdbServerClient.DaemonStatus.Running -> {
+                if (status.version >= FakeStandbyServer.PROTOCOL_VERSION) {
+                    _isDaemonAlive.value = true
+                    Log.i(TAG, "Shell UID daemon v${status.version} is already running and authorized.")
+                    return@withContext true
+                }
+                if (!adbReady) {
+                    _isDaemonAlive.value = true
+                    Log.w(TAG, "Shell UID daemon is outdated (v${status.version} < v${FakeStandbyServer.PROTOCOL_VERSION}), waiting for ADB to upgrade.")
+                    return@withContext true
+                }
+                Log.i(TAG, "Upgrading shell UID daemon from v${status.version} to v${FakeStandbyServer.PROTOCOL_VERSION}...")
+                try { AdbServerClient.stopDaemon(appContext) } catch (_: Throwable) {}
+                try { kadb?.shell("pkill -f '[c]om.example.server.FakeStandbyServer'") } catch (_: Throwable) {}
+                delay(350)
             }
-            if (!adbReady) {
-                _isDaemonAlive.value = true
-                Log.w(TAG, "Shell UID daemon is outdated (v$runningVersion < v${FakeStandbyServer.PROTOCOL_VERSION}), waiting for ADB to upgrade.")
-                return@withContext true
+            AdbServerClient.DaemonStatus.Unauthorized -> {
+                _isDaemonAlive.value = false
+                if (!adbReady) {
+                    _statusMessage.value = "检测到旧版Shell服务(授权不匹配)，请连Wi-Fi重新授权一次"
+                    Log.w(TAG, "Running shell daemon rejected auth token; waiting for ADB to replace it.")
+                    return@withContext false
+                }
+                Log.w(TAG, "Running shell daemon has mismatched auth token (reinstalled APK); replacing...")
+                try { kadb?.shell("pkill -f '[c]om.example.server.FakeStandbyServer'") } catch (_: Throwable) {}
+                delay(350)
             }
-            Log.i(TAG, "Upgrading shell UID daemon from v$runningVersion to v${FakeStandbyServer.PROTOCOL_VERSION}...")
-            try { AdbServerClient.stopDaemon(appContext) } catch (_: Throwable) {}
-            try { kadb?.shell("pkill -f com.example.server.FakeStandbyServer") } catch (_: Throwable) {}
-            delay(300)
+            AdbServerClient.DaemonStatus.NotRunning -> {
+                // Proceed to launch below if ADB is connected
+            }
         }
 
         if (!adbReady || kadb == null) {
@@ -566,19 +605,27 @@ class AdbManager private constructor(private val appContext: Context) {
             val apkPath = appContext.applicationInfo.sourceDir
             val token = AdbServerClient.getOrCreateAuthToken(appContext)
             val port = FakeStandbyServer.DEFAULT_PORT
-            val cmd = "nohup app_process -Djava.class.path=$apkPath /system/bin com.example.server.FakeStandbyServer $port $token >/dev/null 2>&1 &"
-            Log.i(TAG, "Launching shell daemon v${FakeStandbyServer.PROTOCOL_VERSION} via app_process: $cmd")
+            val cmd = "nohup app_process -Djava.class.path='$apkPath' /system/bin com.example.server.FakeStandbyServer $port $token >/dev/null 2>&1 &"
+            Log.i(TAG, "Launching shell daemon v${FakeStandbyServer.PROTOCOL_VERSION} via app_process")
             val resp = kadb.shell(cmd)
             Log.d(TAG, "app_process launch response: ${resp.output}")
 
-            delay(400)
+            var finalStatus: AdbServerClient.DaemonStatus = AdbServerClient.DaemonStatus.NotRunning
+            repeat(4) {
+                delay(250)
+                finalStatus = AdbServerClient.getDaemonStatus(appContext)
+                if (finalStatus is AdbServerClient.DaemonStatus.Running) {
+                    return@repeat
+                }
+            }
 
-            val alive = AdbServerClient.isDaemonRunning(appContext)
+            val alive = finalStatus is AdbServerClient.DaemonStatus.Running
             _isDaemonAlive.value = alive
-            if (alive) {
-                val version = AdbServerClient.getDaemonVersion(appContext)
-                _statusMessage.value = "Shell保活服务已启动 (v$version · 已脱离Wi-Fi限制)"
-                Log.i(TAG, "Shell UID daemon v$version verified alive via IPC!")
+            if (finalStatus is AdbServerClient.DaemonStatus.Running) {
+                _statusMessage.value = "Shell保活服务已启动 (v${finalStatus.version} · 已脱离Wi-Fi限制)"
+                Log.i(TAG, "Shell UID daemon v${finalStatus.version} verified alive & authorized via IPC!")
+            } else {
+                Log.w(TAG, "Shell UID daemon did not become ready after launch: $finalStatus")
             }
             return@withContext alive
         } catch (e: Exception) {
@@ -589,19 +636,33 @@ class AdbManager private constructor(private val appContext: Context) {
 
     fun checkDaemonStatus() {
         scope.launch(Dispatchers.IO) {
-            val alive = AdbServerClient.isDaemonRunning(appContext)
-            _isDaemonAlive.value = alive
-            if (alive) {
-                val version = AdbServerClient.getDaemonVersion(appContext)
-                if (version < FakeStandbyServer.PROTOCOL_VERSION) {
-                    Log.w(TAG, "Outdated shell daemon detected (v$version < v${FakeStandbyServer.PROTOCOL_VERSION})")
+            when (val status = AdbServerClient.getDaemonStatus(appContext)) {
+                is AdbServerClient.DaemonStatus.Running -> {
+                    _isDaemonAlive.value = true
+                    if (status.version < FakeStandbyServer.PROTOCOL_VERSION) {
+                        Log.w(TAG, "Outdated shell daemon detected (v${status.version} < v${FakeStandbyServer.PROTOCOL_VERSION})")
+                        val kadb = activeKadb
+                        val adbReady = try { kadb != null && kadb.connectionCheck() } catch (_: Throwable) { false }
+                        if (adbReady) {
+                            startDaemonIfNecessary()
+                        }
+                    } else {
+                        Log.i(TAG, "Persistent shell daemon v${status.version} is alive and authorized.")
+                    }
+                }
+                AdbServerClient.DaemonStatus.Unauthorized -> {
+                    _isDaemonAlive.value = false
+                    Log.w(TAG, "Shell daemon auth token mismatch (likely reinstalled signed release APK)")
                     val kadb = activeKadb
                     val adbReady = try { kadb != null && kadb.connectionCheck() } catch (_: Throwable) { false }
                     if (adbReady) {
                         startDaemonIfNecessary()
+                    } else {
+                        _statusMessage.value = "检测到旧版Shell服务(授权不匹配)，请连Wi-Fi重新授权一次"
                     }
-                } else {
-                    Log.i(TAG, "Persistent shell daemon v$version is alive and ready for offline use.")
+                }
+                AdbServerClient.DaemonStatus.NotRunning -> {
+                    _isDaemonAlive.value = false
                 }
             }
         }

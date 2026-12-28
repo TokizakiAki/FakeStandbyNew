@@ -73,28 +73,56 @@ object AdbServerClient {
         return token
     }
 
-    /**
-     * Checks if the shell daemon is running and responsive.
-     */
-    suspend fun isDaemonRunning(context: Context): Boolean = withContext(Dispatchers.IO) {
-        val token = getOrCreateAuthToken(context)
-        val response = sendCommand(token, "ping")
-        response == "PONG"
+    sealed class DaemonStatus {
+        data object NotRunning : DaemonStatus()
+        data object Unauthorized : DaemonStatus()
+        data class Running(val version: Int) : DaemonStatus()
     }
 
     /**
-     * Queries the protocol version of the running shell daemon.
-     * Returns 0 if the daemon is unreachable or predates the `version` command (v1).
+     * Checks daemon liveness, auth-token match, and protocol version.
+     * Detects orphaned daemons left behind after reinstalling with a different signing key / wiped data.
      */
-    suspend fun getDaemonVersion(context: Context): Int = withContext(Dispatchers.IO) {
+    suspend fun getDaemonStatus(context: Context): DaemonStatus = withContext(Dispatchers.IO) {
         val token = getOrCreateAuthToken(context)
-        val response = sendCommand(token, "version") ?: return@withContext 0
-        if (response.startsWith("V")) {
-            response.removePrefix("V").toIntOrNull() ?: 0
-        } else {
-            0
+        when (sendCommand(token, "auth_ping")) {
+            "AUTH_OK" -> {
+                val versionResp = sendCommand(token, "version")
+                val version = if (versionResp != null && versionResp.startsWith("V")) {
+                    versionResp.removePrefix("V").toIntOrNull() ?: 0
+                } else {
+                    0
+                }
+                DaemonStatus.Running(version)
+            }
+            "ERR_UNAUTHORIZED" -> DaemonStatus.Unauthorized
+            "ERR_UNKNOWN_CMD" -> {
+                // Legacy v1/v2 daemon with matching auth token (predates auth_ping)
+                val versionResp = sendCommand(token, "version")
+                val version = if (versionResp != null && versionResp.startsWith("V")) {
+                    versionResp.removePrefix("V").toIntOrNull() ?: 0
+                } else {
+                    0
+                }
+                DaemonStatus.Running(version)
+            }
+            null -> DaemonStatus.NotRunning
+            else -> DaemonStatus.NotRunning
         }
     }
+
+    /**
+     * Checks if an authorized shell daemon matching this app install's token is running.
+     */
+    suspend fun isDaemonRunning(context: Context): Boolean =
+        getDaemonStatus(context) is DaemonStatus.Running
+
+    /**
+     * Queries the protocol version of the authorized running shell daemon.
+     * Returns 0 if unreachable, unauthorized, or predates the `version` command (v1).
+     */
+    suspend fun getDaemonVersion(context: Context): Int =
+        (getDaemonStatus(context) as? DaemonStatus.Running)?.version ?: 0
 
     /**
      * Requests the running shell daemon to restore any overridden settings and exit cleanly.

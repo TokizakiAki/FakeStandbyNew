@@ -386,25 +386,29 @@ class FakeStandbyService : Service() {
         stopPowerGuard()
         val appContext = applicationContext
         powerGuardJob = serviceScope.launch {
-            // Ensure the running shell daemon supports protocol v2 (old APK daemons ignore power_guard!)
-            if (AdbServerClient.isDaemonRunning(appContext)) {
-                val version = AdbServerClient.getDaemonVersion(appContext)
-                if (version < FakeStandbyServer.PROTOCOL_VERSION) {
-                    Log.w(TAG, "Daemon is outdated (v$version < v${FakeStandbyServer.PROTOCOL_VERSION}); attempting upgrade")
-                    val upgraded = AdbManager.getInstance(appContext).startDaemonIfNecessary()
-                    val postVersion = if (upgraded) AdbServerClient.getDaemonVersion(appContext) else version
-                    if (postVersion < FakeStandbyServer.PROTOCOL_VERSION) {
-                        mainHandler.post {
-                            Toast.makeText(
-                                appContext,
-                                "Shell保活服务版本较旧，请连Wi-Fi重新授权一次以启用电源键接管",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                        return@launch
+            // Ensure the running shell daemon matches this install's auth token and supports protocol v3
+            var status = AdbServerClient.getDaemonStatus(appContext)
+            if (status == AdbServerClient.DaemonStatus.Unauthorized ||
+                (status is AdbServerClient.DaemonStatus.Running && status.version < FakeStandbyServer.PROTOCOL_VERSION)
+            ) {
+                Log.w(TAG, "Daemon status=$status (need v${FakeStandbyServer.PROTOCOL_VERSION} with matching token); attempting restart")
+                val upgraded = AdbManager.getInstance(appContext).startDaemonIfNecessary()
+                status = if (upgraded) AdbServerClient.getDaemonStatus(appContext) else status
+                if (status !is AdbServerClient.DaemonStatus.Running || status.version < FakeStandbyServer.PROTOCOL_VERSION) {
+                    mainHandler.post {
+                        Toast.makeText(
+                            appContext,
+                            if (status == AdbServerClient.DaemonStatus.Unauthorized) {
+                                "Shell保活服务授权不一致(重装后常见)，请连Wi-Fi重新获取一次授权"
+                            } else {
+                                "Shell保活服务版本较旧，请连Wi-Fi重新授权一次以启用电源键接管"
+                            },
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
+                    return@launch
                 }
-            } else {
+            } else if (status == AdbServerClient.DaemonStatus.NotRunning) {
                 Log.w(TAG, "Shell daemon not running; power button takeover unavailable (falling back to screen-off receiver)")
                 return@launch
             }

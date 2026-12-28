@@ -28,8 +28,9 @@ import kotlin.concurrent.thread
  * 2. Localhost TCP Socket (127.0.0.1:<port>, default 53921)
  *
  * Supported commands:
- * - ping          -> PONG
- * - version       -> V2
+ * - ping          -> PONG (unauthenticated liveness probe)
+ * - auth_ping     -> AUTH_OK (verifies auth token matches current app install)
+ * - version       -> V3 (authenticated)
  * - collapse      -> runs `cmd statusbar collapse`
  * - wake          -> runs `input keyevent 224` + best-effort `wm dismiss-keyguard`
  * - power_guard   -> session-scoped power button & lock suppression ONLY while client stays connected
@@ -40,7 +41,7 @@ import kotlin.concurrent.thread
 object FakeStandbyServer {
 
     private const val TAG = "FakeStandbyServer"
-    const val PROTOCOL_VERSION = 2
+    const val PROTOCOL_VERSION = 3
     const val DEFAULT_PORT = 53921
     const val SOCKET_NAME = "fake_standby_shell_server"
 
@@ -245,8 +246,8 @@ object FakeStandbyServer {
         val token = parts.getOrNull(0).orEmpty()
         val action = parts.getOrNull(1).orEmpty().ifEmpty { token }
 
-        if (authToken.isNotEmpty() && token != authToken && action != "ping" && action != "version") {
-            Log.w(TAG, "Unauthorized request attempt")
+        if (!isAuthorized(authToken, token, action)) {
+            Log.w(TAG, "Unauthorized request attempt for action=$action")
             writer.println("ERR_UNAUTHORIZED")
             writer.flush()
             return
@@ -263,9 +264,16 @@ object FakeStandbyServer {
         writer.flush()
     }
 
+    internal fun isAuthorized(authToken: String, token: String, action: String): Boolean {
+        if (action == "ping") return true
+        return authToken.isEmpty() || token == authToken
+    }
+
     private fun processSimpleAction(action: String): String {
         return when (action) {
             "ping" -> "PONG"
+
+            "auth_ping" -> "AUTH_OK"
 
             "version" -> "V$PROTOCOL_VERSION"
 

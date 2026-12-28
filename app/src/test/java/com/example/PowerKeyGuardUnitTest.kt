@@ -116,4 +116,20 @@ class PowerKeyGuardUnitTest {
             FakeStandbyServer.buildRestoreSettingCommand(lockTimeout, "5000")
         )
     }
+
+    @Test
+    fun isAuthorized_enforcesTokenForAllCommandsExceptPing() {
+        val secret = "token123"
+        assertTrue(FakeStandbyServer.isAuthorized(secret, "wrong", "ping"))
+        assertFalse(FakeStandbyServer.isAuthorized(secret, "wrong", "auth_ping"))
+        assertFalse(FakeStandbyServer.isAuthorized(secret, "wrong", "version"))
+        assertFalse(FakeStandbyServer.isAuthorized(secret, "wrong", "power_guard"))
+        assertFalse(FakeStandbyServer.isAuthorized(secret, "wrong", "exit"))
+
+        assertTrue(FakeStandbyServer.isAuthorized(secret, secret, "auth_ping"))
+        assertTrue(FakeStandbyServer.isAuthorized(secret, secret, "version"))
+        assertTrue(FakeStandbyServer.isAuthorized(secret, secret, "power_guard"))
+        assertTrue(FakeStandbyServer.isAuthorized("", "anything", "power_guard"))
+        assertEquals(3, FakeStandbyServer.PROTOCOL_VERSION)
+    }
 }
