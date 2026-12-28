@@ -41,16 +41,29 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.adb.AdbManager
 import com.example.data.PreferencesManager
 import com.example.receiver.FakeStandbyAdminReceiver
+import com.example.server.AdbServerClient
+import com.example.server.FakeStandbyServer
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 class FakeStandbyService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var prefsManager: PreferencesManager
     private lateinit var audioManager: AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var overlayView: View? = null
     private var countdownOverlayView: View? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -59,6 +72,15 @@ class FakeStandbyService : Service() {
     private var lockTimer: CountDownTimer? = null
     private var audioPlaybackCallback: AudioManager.AudioPlaybackCallback? = null
     private var audioModeListener: AudioManager.OnModeChangedListener? = null
+    private var powerGuardJob: Job? = null
+
+    @Volatile
+    private var powerGuardSession: AdbServerClient.PowerGuardSession? = null
+
+    @Volatile
+    private var isAutoLocking = false
+
+    private val powerWakeHandled = AtomicBoolean(false)
 
     // Touch gesture tracking for emergency wake
     private var tapCount = 0
@@ -70,6 +92,13 @@ class FakeStandbyService : Service() {
         prefsManager = PreferencesManager.getInstance(this)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         createNotificationChannel()
+        // Safety recovery: if a previous session exited uncleanly while FakeStandby is NOT active,
+        // ensure system power_button_short_press is restored to normal.
+        if (!_isStandbyActive.value) {
+            serviceScope.launch {
+                AdbServerClient.restorePowerButton(applicationContext)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -143,7 +172,7 @@ class FakeStandbyService : Service() {
             setTextColor(Color.WHITE)
             textSize = 20f
             gravity = Gravity.CENTER
-            text = "将在 $seconds 秒后进入息屏挂机\n点击屏幕任意位置可取消"
+            text = "将在 $seconds 秒后进入熄屏挂机\n点击屏幕任意位置可取消"
         }
 
         countdownView.addView(
@@ -157,7 +186,7 @@ class FakeStandbyService : Service() {
 
         countdownView.setOnClickListener {
             cancelCountdown()
-            Toast.makeText(this, "息屏挂机已取消", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "熄屏挂机已取消", Toast.LENGTH_SHORT).show()
             stopStandby()
             stopSelf()
         }
@@ -180,7 +209,7 @@ class FakeStandbyService : Service() {
         countDownTimer = object : CountDownTimer((seconds * 1000).toLong(), 1000) {
             override fun onTick(millisUntilFinished: Long) {
                 val remaining = (millisUntilFinished / 1000) + 1
-                textView.text = "将在 $remaining 秒后进入息屏挂机\n点击屏幕任意位置可取消"
+                textView.text = "将在 $remaining 秒后进入熄屏挂机\n点击屏幕任意位置可取消"
             }
 
             override fun onFinish() {
@@ -223,10 +252,8 @@ class FakeStandbyService : Service() {
             }
         }
 
-        // Register power key receiver
-        if (config.powerKeyWake) {
-            registerPowerKeyReceiver()
-        }
+        // Always register power key receiver so pressing power always exits standby (even when lock-shielding is off)
+        registerPowerKeyReceiver()
 
         // Register non-intrusive AudioPlaybackCallback & AudioModeListener for incoming calls
         if (config.callWake) {
@@ -262,9 +289,16 @@ class FakeStandbyService : Service() {
         }
 
         try {
+            isAutoLocking = false
+            powerWakeHandled.set(false)
             windowManager.addView(blackOverlay, layoutParams)
             overlayView = blackOverlay
             _isStandbyActive.value = true
+
+            // Take over physical power button short press strictly while FakeStandby is active
+            if (config.powerKeyWake) {
+                startPowerGuard()
+            }
 
             // Hide system status bar and navigation bar completely
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -316,6 +350,7 @@ class FakeStandbyService : Service() {
     }
 
     private fun triggerAutoLock() {
+        isAutoLocking = true
         stopStandby()
         val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         val adminComponent = ComponentName(this, FakeStandbyAdminReceiver::class.java)
@@ -364,12 +399,133 @@ class FakeStandbyService : Service() {
         stopSelf()
     }
 
+    private fun startPowerGuard() {
+        stopPowerGuard()
+        val appContext = applicationContext
+        powerGuardJob = serviceScope.launch {
+            // Ensure the running shell daemon supports protocol v2 (old APK daemons ignore power_guard!)
+            if (AdbServerClient.isDaemonRunning(appContext)) {
+                val version = AdbServerClient.getDaemonVersion(appContext)
+                if (version < FakeStandbyServer.PROTOCOL_VERSION) {
+                    Log.w(TAG, "Daemon is outdated (v$version < v${FakeStandbyServer.PROTOCOL_VERSION}); attempting upgrade")
+                    val upgraded = AdbManager.getInstance(appContext).startDaemonIfNecessary()
+                    val postVersion = if (upgraded) AdbServerClient.getDaemonVersion(appContext) else version
+                    if (postVersion < FakeStandbyServer.PROTOCOL_VERSION) {
+                        mainHandler.post {
+                            Toast.makeText(
+                                appContext,
+                                "Shell保活服务版本较旧，请连Wi-Fi重新授权一次以启用电源键接管",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        return@launch
+                    }
+                }
+            } else {
+                Log.w(TAG, "Shell daemon not running; power button takeover unavailable (falling back to screen-off receiver)")
+                return@launch
+            }
+
+            val session = AdbServerClient.startPowerGuard(
+                context = appContext,
+                isCancelled = {
+                    !_isStandbyActive.value || !prefsManager.config.value.powerKeyWake || isAutoLocking
+                },
+                onShortPress = {
+                    mainHandler.post {
+                        if (_isStandbyActive.value && !isAutoLocking && powerWakeHandled.compareAndSet(false, true)) {
+                            Log.i(TAG, "Power key short press intercepted during FakeStandby — exiting & ensuring unlocked screen")
+                            handlePowerKeyWake(appContext, fromScreenOff = false)
+                        }
+                    }
+                },
+                onEnded = {
+                    powerGuardSession = null
+                }
+            )
+            if (session != null) {
+                if (!_isStandbyActive.value || !prefsManager.config.value.powerKeyWake || isAutoLocking) {
+                    session.stop()
+                } else {
+                    powerGuardSession = session
+                    Log.i(TAG, "PowerGuard ready status: ${session.readyStatus}")
+                }
+            }
+        }
+    }
+
+    private fun detachPowerGuard(): AdbServerClient.PowerGuardSession? {
+        powerGuardJob?.cancel()
+        powerGuardJob = null
+        val session = powerGuardSession
+        powerGuardSession = null
+        return session
+    }
+
+    private fun stopPowerGuard() {
+        detachPowerGuard()?.stop()
+    }
+
+    /**
+     * Exits FakeStandby immediately like tapping the QS tile, while keeping Layer-2 lock prevention
+     * active briefly until we confirm the screen is awake (or wake it + dismiss insecure keyguard).
+     * Guarantees all system power/lock settings are restored right after.
+     */
+    private fun handlePowerKeyWake(appContext: Context, fromScreenOff: Boolean) {
+        val pendingGuard = detachPowerGuard()
+        if (prefsManager.config.value.hapticFeedback) {
+            performHapticPulse(short = false)
+        }
+        Toast.makeText(appContext, "电源键已亮屏并退出熄屏", Toast.LENGTH_SHORT).show()
+        stopStandby(stopGuard = false)
+        stopSelf()
+
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (fromScreenOff) {
+                    // Screen already turned off (e.g., OEM ignored power_button_short_press=0 or getevent blocked)
+                    AdbServerClient.wakeScreen(appContext)
+                    delay(350L)
+                } else {
+                    // Give OEM ROMs a brief window in case they still sleep display right after KEY_POWER UP
+                    if (pm != null && !pm.isInteractive) {
+                        AdbServerClient.wakeScreen(appContext)
+                        delay(300L)
+                    } else {
+                        delay(200L)
+                        if (pm != null && !pm.isInteractive) {
+                            Log.i(TAG, "Screen went off on OEM ROM after power press; waking & dismissing keyguard")
+                            AdbServerClient.wakeScreen(appContext)
+                            delay(300L)
+                        }
+                    }
+                }
+            } finally {
+                pendingGuard?.stop()
+                AdbServerClient.restorePowerButton(appContext)
+            }
+        }
+    }
+
     private fun registerPowerKeyReceiver() {
         if (powerKeyReceiver != null) return
         powerKeyReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
-                    Intent.ACTION_SCREEN_OFF, Intent.ACTION_USER_PRESENT -> {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        val shouldWake = prefsManager.config.value.powerKeyWake &&
+                                _isStandbyActive.value &&
+                                !isAutoLocking
+                        if (shouldWake && powerWakeHandled.compareAndSet(false, true)) {
+                            Log.i(TAG, "ACTION_SCREEN_OFF during active FakeStandby — waking immediately with lock guard held")
+                            handlePowerKeyWake(applicationContext, fromScreenOff = true)
+                        } else if (!powerWakeHandled.get()) {
+                            stopStandby()
+                            stopSelf()
+                        }
+                    }
+                    Intent.ACTION_USER_PRESENT -> {
                         stopStandby()
                         stopSelf()
                     }
@@ -501,7 +657,11 @@ class FakeStandbyService : Service() {
         )
     }
 
-    private fun stopStandby() {
+    private fun stopStandby(stopGuard: Boolean = true) {
+        _isStandbyActive.value = false
+        if (stopGuard) {
+            stopPowerGuard()
+        }
         cancelCountdown()
         lockTimer?.cancel()
         lockTimer = null
@@ -518,7 +678,6 @@ class FakeStandbyService : Service() {
             }
             wakeLock = null
         }
-        _isStandbyActive.value = false
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
@@ -555,12 +714,12 @@ class FakeStandbyService : Service() {
                     val remainingMins = (remainingMillis / 60000L).toInt()
                     val hrs = remainingMins / 60
                     val mins = remainingMins % 60
-                    if (hrs > 0) "息屏挂机中 · 剩余 ${hrs}小时${mins}分锁屏" else "息屏挂机中 · 剩余 ${mins}分钟锁屏"
+                    if (hrs > 0) "熄屏挂机中 · 剩余 ${hrs}小时${mins}分锁屏" else "熄屏挂机中 · 剩余 ${mins}分钟锁屏"
                 } else {
                     getString(R.string.notification_title)
                 }
             }
-            countingDown -> "FakeStandby 准备息屏中..."
+            countingDown -> "FakeStandby 准备熄屏中..."
             else -> getString(R.string.notification_ready_title)
         }
 
@@ -603,6 +762,7 @@ class FakeStandbyService : Service() {
 
     override fun onDestroy() {
         stopStandby()
+        serviceScope.cancel()
         super.onDestroy()
     }
 

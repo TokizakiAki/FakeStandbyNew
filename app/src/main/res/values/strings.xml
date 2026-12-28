@@ -1,12 +1,12 @@
 <resources>
     <string name="app_name">FakeStandby</string>
-    <string name="tile_name">息屏挂机</string>
-    <string name="tile_desc">OLED息屏挂机并自动收起控制中心</string>
-    <string name="notification_title">息屏挂机中</string>
+    <string name="tile_name">熄屏挂机</string>
+    <string name="tile_desc">OLED熄屏挂机并自动收起控制中心</string>
+    <string name="notification_title">熄屏挂机中</string>
     <string name="notification_channel_name">FakeStandby 运行状态</string>
-    <string name="notification_channel_desc">显示息屏挂机运行中的常驻状态栏通知</string>
+    <string name="notification_channel_desc">显示熄屏挂机运行中的常驻状态栏通知</string>
     <string name="notification_ready_title">FakeStandby 就绪待命</string>
-    <string name="notification_ready_content">点击控制中心磁贴或主界面按钮即可开启息屏挂机</string>
+    <string name="notification_ready_content">点击控制中心磁贴或主界面按钮即可开启熄屏挂机</string>
     <string name="notification_action_stop">退出挂机</string>
     <string name="notification_channel_adb_pairing">无线调试配对服务</string>
     <string name="notification_adb_pairing_searching_title">正在搜索无线调试配对端口…</string>

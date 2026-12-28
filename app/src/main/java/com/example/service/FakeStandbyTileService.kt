@@ -56,7 +56,7 @@ class FakeStandbyTileService : TileService() {
         val tile = qsTile ?: return
         tile.state = if (isActive) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = if (isActive) "已全屏息屏" else "点击开启"
+            tile.subtitle = if (isActive) "已全屏熄屏" else "点击开启"
         }
         tile.updateTile()
     }

@@ -69,7 +69,12 @@ class AdbManager private constructor(private val appContext: Context) {
         appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
     }
 
+    private val nsdLock = Any()
+
+    @Volatile
     private var pairingDiscoveryListener: NsdManager.DiscoveryListener? = null
+
+    @Volatile
     private var connectDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -147,50 +152,65 @@ class AdbManager private constructor(private val appContext: Context) {
      * Start mDNS discovery for Wireless Debugging pairing (_adb-tls-pairing._tcp)
      */
     fun startPairingDiscovery(onPortFound: ((Int) -> Unit)? = null) {
-        if (_isSearchingPairing.value) return
-        stopPairingDiscovery()
-        _isSearchingPairing.value = true
-        _statusMessage.value = "正在搜索无线调试配对端口…"
+        synchronized(nsdLock) {
+            if (_isSearchingPairing.value || pairingDiscoveryListener != null) return
+            _isSearchingPairing.value = true
+            _statusMessage.value = "正在搜索无线调试配对端口…"
 
-        pairingDiscoveryListener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) {
-                Log.d(TAG, "Pairing discovery started: $regType")
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {
+                    Log.d(TAG, "Pairing discovery started: $regType")
+                }
+
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    Log.d(TAG, "Pairing service found: ${serviceInfo.serviceName}, type: ${serviceInfo.serviceType}")
+                    resolvePairingService(serviceInfo, onPortFound)
+                }
+
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                    Log.d(TAG, "Pairing service lost: ${serviceInfo.serviceName}")
+                }
+
+                override fun onDiscoveryStopped(serviceType: String) {
+                    Log.d(TAG, "Pairing discovery stopped: $serviceType")
+                    synchronized(nsdLock) {
+                        if (pairingDiscoveryListener === this) {
+                            pairingDiscoveryListener = null
+                            _isSearchingPairing.value = false
+                        }
+                    }
+                }
+
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    Log.e(TAG, "Pairing discovery start failed: $errorCode")
+                    synchronized(nsdLock) {
+                        if (pairingDiscoveryListener === this) {
+                            pairingDiscoveryListener = null
+                            _isSearchingPairing.value = false
+                        }
+                    }
+                    _statusMessage.value = "搜索服务失败(错误码:$errorCode)"
+                }
+
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    Log.e(TAG, "Pairing discovery stop failed: $errorCode")
+                }
             }
 
-            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                Log.d(TAG, "Pairing service found: ${serviceInfo.serviceName}, type: ${serviceInfo.serviceType}")
-                resolvePairingService(serviceInfo, onPortFound)
-            }
-
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                Log.d(TAG, "Pairing service lost: ${serviceInfo.serviceName}")
-            }
-
-            override fun onDiscoveryStopped(serviceType: String) {
-                Log.d(TAG, "Pairing discovery stopped: $serviceType")
+            pairingDiscoveryListener = listener
+            try {
+                nsdManager.discoverServices(
+                    SERVICE_TYPE_PAIRING,
+                    NsdManager.PROTOCOL_DNS_SD,
+                    listener
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Error starting pairing discovery", e)
+                if (pairingDiscoveryListener === listener) {
+                    pairingDiscoveryListener = null
+                }
                 _isSearchingPairing.value = false
             }
-
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                Log.e(TAG, "Pairing discovery start failed: $errorCode")
-                _isSearchingPairing.value = false
-                _statusMessage.value = "搜索服务失败(错误码:$errorCode)"
-            }
-
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                Log.e(TAG, "Pairing discovery stop failed: $errorCode")
-            }
-        }
-
-        try {
-            nsdManager.discoverServices(
-                SERVICE_TYPE_PAIRING,
-                NsdManager.PROTOCOL_DNS_SD,
-                pairingDiscoveryListener
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "Error starting pairing discovery", e)
-            _isSearchingPairing.value = false
         }
     }
 
@@ -253,15 +273,19 @@ class AdbManager private constructor(private val appContext: Context) {
     }
 
     fun stopPairingDiscovery() {
-        pairingDiscoveryListener?.let {
+        val listener = synchronized(nsdLock) {
+            val current = pairingDiscoveryListener
+            pairingDiscoveryListener = null
+            _isSearchingPairing.value = false
+            current
+        }
+        listener?.let {
             try {
                 nsdManager.stopServiceDiscovery(it)
             } catch (e: Exception) {
                 Log.e(TAG, "Error stopping pairing discovery", e)
             }
-            pairingDiscoveryListener = null
         }
-        _isSearchingPairing.value = false
     }
 
     /**
@@ -269,65 +293,79 @@ class AdbManager private constructor(private val appContext: Context) {
      * Keeps listening to handle dynamic port reassignments.
      */
     fun startConnectDiscovery() {
-        if (connectDiscoveryListener != null) return
-        connectDiscoveryListener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) {
-                Log.d(TAG, "Connect discovery started: $regType")
-            }
+        synchronized(nsdLock) {
+            if (connectDiscoveryListener != null) return
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {
+                    Log.d(TAG, "Connect discovery started: $regType")
+                }
 
-            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                Log.d(TAG, "Connect service found: ${serviceInfo.serviceName}")
-                try {
-                    nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                            Log.w(TAG, "Connect resolve failed: $errorCode")
-                        }
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    Log.d(TAG, "Connect service found: ${serviceInfo.serviceName}")
+                    try {
+                        nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                                Log.w(TAG, "Connect resolve failed: $errorCode")
+                            }
 
-                        override fun onServiceResolved(info: NsdServiceInfo) {
-                            val port = info.port
-                            if (port > 0) {
-                                _discoveredConnectPort.value = port
-                                activeConnectPort = port
-                                prefs.setAdbConnectPort(port)
-                                Log.i(TAG, "Discovered active connect port: $port")
-                                scope.launch {
-                                    connect(port)
+                            override fun onServiceResolved(info: NsdServiceInfo) {
+                                val port = info.port
+                                if (port > 0) {
+                                    _discoveredConnectPort.value = port
+                                    activeConnectPort = port
+                                    prefs.setAdbConnectPort(port)
+                                    Log.i(TAG, "Discovered active connect port: $port")
+                                    scope.launch {
+                                        connect(port)
+                                    }
                                 }
                             }
+                        })
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error resolving connect service", e)
+                    }
+                }
+
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                    Log.d(TAG, "Connect service lost: ${serviceInfo.serviceName}")
+                }
+
+                override fun onDiscoveryStopped(serviceType: String) {
+                    Log.d(TAG, "Connect discovery stopped: $serviceType")
+                    synchronized(nsdLock) {
+                        if (connectDiscoveryListener === this) {
+                            connectDiscoveryListener = null
                         }
-                    })
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error resolving connect service", e)
+                    }
+                }
+
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    Log.e(TAG, "Connect discovery start failed: $errorCode")
+                    synchronized(nsdLock) {
+                        if (connectDiscoveryListener === this) {
+                            connectDiscoveryListener = null
+                        }
+                    }
+                }
+
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    Log.e(TAG, "Connect discovery stop failed: $errorCode")
                 }
             }
 
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                Log.d(TAG, "Connect service lost: ${serviceInfo.serviceName}")
+            connectDiscoveryListener = listener
+            try {
+                nsdManager.discoverServices(
+                    SERVICE_TYPE_CONNECT,
+                    NsdManager.PROTOCOL_DNS_SD,
+                    listener
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Error starting connect discovery", e)
+                if (connectDiscoveryListener === listener) {
+                    connectDiscoveryListener = null
+                }
             }
-
-            override fun onDiscoveryStopped(serviceType: String) {
-                Log.d(TAG, "Connect discovery stopped: $serviceType")
-                connectDiscoveryListener = null
-            }
-
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                Log.e(TAG, "Connect discovery start failed: $errorCode")
-                connectDiscoveryListener = null
-            }
-
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                Log.e(TAG, "Connect discovery stop failed: $errorCode")
-            }
-        }
-
-        try {
-            nsdManager.discoverServices(
-                SERVICE_TYPE_CONNECT,
-                NsdManager.PROTOCOL_DNS_SD,
-                connectDiscoveryListener
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "Error starting connect discovery", e)
         }
     }
 
@@ -456,14 +494,32 @@ class AdbManager private constructor(private val appContext: Context) {
      * `cmd statusbar collapse` with UID 2000 even after Wi-Fi is completely turned off!
      */
     suspend fun startDaemonIfNecessary(): Boolean = withContext(Dispatchers.IO) {
-        if (AdbServerClient.isDaemonRunning(appContext)) {
-            _isDaemonAlive.value = true
-            Log.i(TAG, "Shell UID daemon is already running and responding to IPC.")
-            return@withContext true
+        val kadb = activeKadb
+        val adbReady = try {
+            kadb != null && kadb.connectionCheck()
+        } catch (_: Throwable) {
+            false
         }
 
-        val kadb = activeKadb
-        if (kadb == null || !kadb.connectionCheck()) {
+        if (AdbServerClient.isDaemonRunning(appContext)) {
+            val runningVersion = AdbServerClient.getDaemonVersion(appContext)
+            if (runningVersion >= FakeStandbyServer.PROTOCOL_VERSION) {
+                _isDaemonAlive.value = true
+                Log.i(TAG, "Shell UID daemon v$runningVersion is already running and up to date.")
+                return@withContext true
+            }
+            if (!adbReady) {
+                _isDaemonAlive.value = true
+                Log.w(TAG, "Shell UID daemon is outdated (v$runningVersion < v${FakeStandbyServer.PROTOCOL_VERSION}), waiting for ADB to upgrade.")
+                return@withContext true
+            }
+            Log.i(TAG, "Upgrading shell UID daemon from v$runningVersion to v${FakeStandbyServer.PROTOCOL_VERSION}...")
+            try { AdbServerClient.stopDaemon(appContext) } catch (_: Throwable) {}
+            try { kadb?.shell("pkill -f com.example.server.FakeStandbyServer") } catch (_: Throwable) {}
+            delay(300)
+        }
+
+        if (!adbReady || kadb == null) {
             Log.d(TAG, "Cannot launch shell daemon: Wireless ADB is not connected.")
             return@withContext false
         }
@@ -473,17 +529,18 @@ class AdbManager private constructor(private val appContext: Context) {
             val token = AdbServerClient.getOrCreateAuthToken(appContext)
             val port = FakeStandbyServer.DEFAULT_PORT
             val cmd = "nohup app_process -Djava.class.path=$apkPath /system/bin com.example.server.FakeStandbyServer $port $token >/dev/null 2>&1 &"
-            Log.i(TAG, "Launching shell daemon via app_process: $cmd")
+            Log.i(TAG, "Launching shell daemon v${FakeStandbyServer.PROTOCOL_VERSION} via app_process: $cmd")
             val resp = kadb.shell(cmd)
             Log.d(TAG, "app_process launch response: ${resp.output}")
 
-            delay(350)
+            delay(400)
 
             val alive = AdbServerClient.isDaemonRunning(appContext)
             _isDaemonAlive.value = alive
             if (alive) {
-                _statusMessage.value = "Shell保活服务已启动 (已脱离Wi-Fi限制)"
-                Log.i(TAG, "Shell UID daemon verified alive via IPC!")
+                val version = AdbServerClient.getDaemonVersion(appContext)
+                _statusMessage.value = "Shell保活服务已启动 (v$version · 已脱离Wi-Fi限制)"
+                Log.i(TAG, "Shell UID daemon v$version verified alive via IPC!")
             }
             return@withContext alive
         } catch (e: Exception) {
@@ -497,7 +554,17 @@ class AdbManager private constructor(private val appContext: Context) {
             val alive = AdbServerClient.isDaemonRunning(appContext)
             _isDaemonAlive.value = alive
             if (alive) {
-                Log.i(TAG, "Persistent shell daemon is alive and ready for offline use.")
+                val version = AdbServerClient.getDaemonVersion(appContext)
+                if (version < FakeStandbyServer.PROTOCOL_VERSION) {
+                    Log.w(TAG, "Outdated shell daemon detected (v$version < v${FakeStandbyServer.PROTOCOL_VERSION})")
+                    val kadb = activeKadb
+                    val adbReady = try { kadb != null && kadb.connectionCheck() } catch (_: Throwable) { false }
+                    if (adbReady) {
+                        startDaemonIfNecessary()
+                    }
+                } else {
+                    Log.i(TAG, "Persistent shell daemon v$version is alive and ready for offline use.")
+                }
             }
         }
     }

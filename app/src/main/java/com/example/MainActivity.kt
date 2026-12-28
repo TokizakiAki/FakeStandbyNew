@@ -407,7 +407,7 @@ fun MasterStatusHeroCard(
                 Text(
                     text = when {
                         !hasOverlayPermission -> "需要悬浮窗权限"
-                        isStandbyActive -> "息屏挂机中 · 状态栏已隐藏"
+                        isStandbyActive -> "熄屏挂机中 · 状态栏已隐藏"
                         isDaemonAlive -> "Shell保活服务运行中 (免Wi-Fi) · 待命"
                         isAdbPaired -> "无线 ADB 已就绪 · 待命"
                         else -> "待命 (建议先配对无线调试)"
@@ -423,7 +423,7 @@ fun MasterStatusHeroCard(
             Spacer(modifier = Modifier.height(14.dp))
 
             Text(
-                text = if (isStandbyActive) "息屏挂机中" else "一键开启息屏",
+                text = if (isStandbyActive) "熄屏挂机中" else "一键开启熄屏",
                 style = MaterialTheme.typography.headlineSmall.copy(
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -455,8 +455,8 @@ fun MasterStatusHeroCard(
                 Text(
                     text = when {
                         !hasOverlayPermission -> "前往授予悬浮窗权限"
-                        isStandbyActive -> "退出息屏挂机"
-                        else -> "立即开启息屏挂机"
+                        isStandbyActive -> "退出熄屏挂机"
+                        else -> "立即开启熄屏挂机"
                     },
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                 )
@@ -1039,7 +1039,7 @@ fun TimerSettingsSection(
                     )
                     Text(
                         text = if (timerEnabled) "达到指定时长后锁定手机"
-                        else "无限时间息屏挂机，直到手动唤醒",
+                        else "无限时间熄屏挂机，直到手动唤醒",
                         style = MaterialTheme.typography.bodySmall.copy(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontSize = 12.sp
@@ -1178,7 +1178,7 @@ fun WakeUpSettingsSection(
             SettingToggleRow(
                 icon = Icons.Default.Call,
                 title = "通话呼入自动点亮屏幕",
-                desc = "通过原生非侵入式 监听系统音频通道，当检测到通话接入时，自动退出息屏并点亮屏幕。",
+                desc = "通过原生非侵入式 监听系统音频通道，当检测到通话接入时，自动退出熄屏并点亮屏幕。",
                 checked = config.callWake,
                 onCheckedChange = onUpdateCallWake
             )
@@ -1186,15 +1186,15 @@ fun WakeUpSettingsSection(
             SettingToggleRow(
                 icon = Icons.Default.TouchApp,
                 title = "四指触摸唤醒",
-                desc = "息屏期间所有触控完全阻断。任意四根手指同时按在屏幕上即可解锁，防止误触游戏。",
+                desc = "熄屏期间所有触控完全阻断。任意四根手指同时按在屏幕上即可解锁，防止误触游戏。",
                 checked = config.fourFingerWake,
                 onCheckedChange = onUpdateFourFinger
             )
 
             SettingToggleRow(
                 icon = Icons.Default.PowerSettingsNew,
-                title = "锁屏键 / 电源键开启",
-                desc = "按下机身侧边电源/锁屏键时立即退出挂机并恢复屏幕。",
+                title = "电源键关闭熄屏",
+                desc = "仅在熄屏功能启用期间接管电源键，熄屏时单击电源键亮屏。",
                 checked = config.powerKeyWake,
                 onCheckedChange = onUpdatePowerKey
             )
